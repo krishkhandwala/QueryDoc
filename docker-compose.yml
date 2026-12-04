@@ -1,0 +1,112 @@
+services:
+  # QueryDoctor Internal Metadata Database (strictly isolated from customer DBs)
+  internal-db:
+    image: postgres:16-alpine
+    container_name: querydoctor-internal-db
+    environment:
+      POSTGRES_USER: ${INTERNAL_DB_USER:-querydoctor}
+      POSTGRES_PASSWORD: ${INTERNAL_DB_PASSWORD:-querydoctor_secret}
+      POSTGRES_DB: ${INTERNAL_DB_NAME:-querydoctor_meta}
+    ports:
+      - "5433:5432"
+    volumes:
+      - internal_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${INTERNAL_DB_USER:-querydoctor} -d ${INTERNAL_DB_NAME:-querydoctor_meta}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Redis for Celery broker & result backend
+  redis:
+    image: redis:7-alpine
+    container_name: querydoctor-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Separate Dockerized Benchmark PostgreSQL Instance (with pg_stat_statements)
+  benchmark-db:
+    image: postgres:16-alpine
+    container_name: querydoctor-benchmark-db
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_preload_libraries=pg_stat_statements"
+      - "-c"
+      - "pg_stat_statements.max=10000"
+      - "-c"
+      - "pg_stat_statements.track=all"
+      - "-c"
+      - "track_io_timing=on"
+    environment:
+      POSTGRES_USER: ${BENCHMARK_DB_USER:-bench_user}
+      POSTGRES_PASSWORD: ${BENCHMARK_DB_PASSWORD:-bench_pass}
+      POSTGRES_DB: ${BENCHMARK_DB_NAME:-ecommerce_bench}
+    ports:
+      - "5434:5432"
+    volumes:
+      - benchmark_pg_data:/var/lib/postgresql/data
+      - ./benchmark/postgres/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${BENCHMARK_DB_USER:-bench_user} -d ${BENCHMARK_DB_NAME:-ecommerce_bench}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # FastAPI Backend
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: querydoctor-backend
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${INTERNAL_DB_USER:-querydoctor}:${INTERNAL_DB_PASSWORD:-querydoctor_secret}@internal-db:5432/${INTERNAL_DB_NAME:-querydoctor_meta}
+      REDIS_URL: redis://redis:6379/0
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
+      CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+    ports:
+      - "8000:8000"
+    depends_on:
+      internal-db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Celery Worker for Async Collection & Diagnostics
+  celery-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: querydoctor-celery-worker
+    command: celery -A app.workers.celery_app worker --loglevel=info
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${INTERNAL_DB_USER:-querydoctor}:${INTERNAL_DB_PASSWORD:-querydoctor_secret}@internal-db:5432/${INTERNAL_DB_NAME:-querydoctor_meta}
+      REDIS_URL: redis://redis:6379/0
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
+    depends_on:
+      internal-db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # React + TypeScript Frontend
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: querydoctor-frontend
+    environment:
+      VITE_API_URL: http://localhost:8000
+    ports:
+      - "5173:5173"
+    depends_on:
+      - backend
+
+volumes:
+  internal_pg_data:
+  benchmark_pg_data:
